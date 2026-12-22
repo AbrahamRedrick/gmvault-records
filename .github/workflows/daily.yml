@@ -1,0 +1,208 @@
+name: GMvault public records
+on:
+  schedule:
+    - cron: '17 1 * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: gmvault-public
+  cancel-in-progress: false
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 28
+    env:
+      OMP_THREAD_LIMIT: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install PDF reader and English OCR
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y poppler-utils tesseract-ocr tesseract-ocr-eng
+      - name: Collect public tax documents
+        shell: python
+        run: |
+          """GMvault public-only indexer. No personal data or API keys required."""
+          import sys,os,re,hashlib,base64,gzip,json,html,subprocess,tempfile,shutil,time
+          from pathlib import Path
+          from urllib.parse import urlsplit,urlencode,urljoin,quote
+          from urllib.request import Request,urlopen,build_opener,HTTPRedirectHandler
+          from concurrent.futures import ThreadPoolExecutor
+          class Direct(HTTPRedirectHandler):
+           def redirect_request(self,*args):return None
+          direct=build_opener(Direct)
+          def allowed(url):
+           p=urlsplit(url)
+           return p.scheme=='https' and not p.username and not p.password and p.port in (443,None) and any(p.hostname==s or (p.hostname or '').endswith('.'+s) for s in ['fbr.gov.pk','na.gov.pk','shc.gov.pk','lhc.gov.pk','ihc.gov.pk','peshawarhighcourt.gov.pk','bhc.gov.pk','atir.gov.pk','supremecourt.gov.pk'])
+          def source(url,form=None):
+           if not allowed(url):raise ValueError('domain')
+           with direct.open(Request(url,headers={'User-Agent':'GMvault public research index/1.0'},data=urlencode(form).encode() if form else None),timeout=15) as r:return r.read(70000000)
+          def clean(t):return ' '.join(html.unescape(re.sub('<[^>]+>',' ',str(t))).split())
+          def special(k):
+           name='ShowOrdersFiltered' if k.startswith('c') else 'LoadSROs'
+           cols=['DocumentNumber','DocumentTitle','CreationDate','UploadedFile1'] if k.startswith('c') else ['SRONumber','Title','CreationDate','CategoryTitle','UploadedFile1']
+           form=dict(draw=1,start=0,length=30,**{'order[0][column]':'0','order[0][dir]':'desc','search[value]':'','search[regex]':'false'})
+           if k.startswith('c'):form.update(CategoryID=['231','345','180','623'][int(k[1])],Parent='true')
+           else:form.update(department='Income Tax')
+           for i,c in enumerate(cols):
+            for key,value in [('name',c),('data',c),('searchable','true'),('orderable','true'),('search][value',''),('search][regex','false')]:form['columns[%d][%s]'%(i,key)]=value
+           body=json.loads(source('https://www.fbr.gov.pk/Home/'+name,form))
+           return [(r['UploadedFile1'],clean(' '.join(str(r.get(x) or '') for x in cols[:3]))) for r in body['data'] if r.get('UploadedFile1')]
+          def feed(it):
+           key,f=it
+           try:
+            if key=='ihc':links=ihc()
+            elif key.startswith('c') or key=='sro':links=special(key)
+            else:
+             if key=='phc':
+              data=source(f['url']+'?action=search',dict(year=str(datetime.now(timezone.utc).year-day()%4),judge='',category='',txtsearchbyremarks='tax',submit='search')).decode(errors='ignore')
+             elif key=='bhc':
+              main=source('https://bhc.gov.pk/resources/judgments').decode(errors='ignore')
+              choices=re.findall(r'href="(https://bhc.gov.pk/resources/judgments/[^"]+/reported-judgments)"',main)
+              data=source(choices[day()%len(choices)] if choices else f['url']).decode(errors='ignore')
+             else:data=source(f['url']).decode(errors='ignore')
+             links=[(urljoin(f['url'],html.unescape(u).strip()).replace(' ','%20'),clean(t)) for u,t in re.findall(r'<a\b[^>]*?href=["\x27]([^"\x27]+)["\x27][^>]*>(.*?)</a>',data,re.I|re.S)]
+            if key in courts and key!='ihc':
+             links=[]
+             for row in re.findall(r'<tr\b.*?</tr>|<li\b.*?</li>',data,re.S|re.I):
+              for href in re.findall(r'''href=["']([^"']+)''',row,re.I):links.append((urljoin(f['url'],html.unescape(href).strip()).replace(' ','%20'),clean(row)[:450]))
+            out=[]
+            for u,t in links:
+             t=t.split('/Date(')[0].strip()
+             if not allowed(u) or not re.search(r'\.pdf($|\?)|caselaw/(view-file|download-file)',u,re.I):continue
+             if key=='na' and 'constitution' not in t.lower():continue
+             if key in courts and not tax.search(t+' '+u):continue
+             out.append((u,(t or u.rsplit('/',1)[1])[:380],f['label']))
+            return key,out[:2] if key in ['0','1','2','3','4','na'] else out
+           except Exception:return key,[]
+          def extract(raw):
+           with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/'source.pdf';p.write_bytes(raw)
+            t=subprocess.check_output(['pdftotext','-enc','UTF-8',str(p),'-'],timeout=50,stderr=subprocess.DEVNULL).decode(errors='replace')
+            pages=t.split('\f')
+            if not pages[-1].strip():pages.pop()
+            ocr=False
+            if shutil.which('tesseract') and shutil.which('pdftoppm'):
+             for n in [i for i,x in enumerate(pages) if len(x.strip())<50][:10]:
+              try:
+               buf=subprocess.check_output(['pdftoppm','-f',str(n+1),'-l',str(n+1),'-singlefile','-scale-to','1750','-gray',str(p)],timeout=10,stderr=subprocess.DEVNULL)
+               txt=subprocess.check_output(['tesseract','stdin','stdout','-l','eng'],input=buf,timeout=18,stderr=subprocess.DEVNULL).decode()
+               if len(txt)>len(pages[n]):pages[n]=txt;ocr=True
+              except Exception:pass
+            return [' '.join(t.split()) for t in pages],ocr
+
+          feeds={'0': {'label': 'sales-tax-act', 'path': 'sales-tax-act/301', 'url': 'https://www.fbr.gov.pk/categ/sales-tax-act/301'}, '1': {'label': 'income-tax-rules-2002', 'path': 'income-tax-rules-2002/335', 'url': 'https://www.fbr.gov.pk/categ/income-tax-rules-2002/335'}, '2': {'label': 'federal-excise-act', 'path': 'federal-excise-act/346', 'url': 'https://www.fbr.gov.pk/categ/federal-excise-act/346'}, '3': {'label': 'finance-acts', 'path': 'finance-acts/620', 'url': 'https://www.fbr.gov.pk/categ/finance-acts/620'}, '4': {'label': 'income-tax-ordinance', 'path': 'income-tax-ordinance/326', 'url': 'https://www.fbr.gov.pk/categ/income-tax-ordinance/326'}, '665': {'label': 'ATIR · Inland Appellate Tribunal', 'path': 'appellate-tribunal/665', 'url': 'https://www.fbr.gov.pk/categ/appellate-tribunal/665'}, '673': {'label': 'Supreme Court · Sales Tax', 'path': 'sales-tax/673', 'url': 'https://www.fbr.gov.pk/categ/sales-tax/673'}, '674': {'label': 'Supreme Court · Income Tax', 'path': 'income-tax/674', 'url': 'https://www.fbr.gov.pk/categ/income-tax/674'}, '675': {'label': 'Supreme Court · Customs Duty', 'path': 'customs-duty/675', 'url': 'https://www.fbr.gov.pk/categ/customs-duty/675'}, '676': {'label': 'Supreme Court · Wealth Tax', 'path': 'wealth-tax/676', 'url': 'https://www.fbr.gov.pk/categ/wealth-tax/676'}, '682': {'label': 'Lahore HC · Sales Tax', 'path': 'sales-tax/682', 'url': 'https://www.fbr.gov.pk/categ/sales-tax/682'}, '683': {'label': 'Lahore HC · Income Tax', 'path': 'income-tax/683', 'url': 'https://www.fbr.gov.pk/categ/income-tax/683'}, '684': {'label': 'Lahore HC · Customs Duty', 'path': 'customs-duty/684', 'url': 'https://www.fbr.gov.pk/categ/customs-duty/684'}, '685': {'label': 'Lahore HC · Wealth Tax', 'path': 'wealth-tax/685', 'url': 'https://www.fbr.gov.pk/categ/wealth-tax/685'}, '686': {'label': 'Islamabad HC · Sales Tax', 'path': 'sales-tax/686', 'url': 'https://www.fbr.gov.pk/categ/sales-tax/686'}, '687': {'label': 'Islamabad HC · Income Tax', 'path': 'income-tax/687', 'url': 'https://www.fbr.gov.pk/categ/income-tax/687'}, '688': {'label': 'Islamabad HC · Customs Duty', 'path': 'customs-duty/688', 'url': 'https://www.fbr.gov.pk/categ/customs-duty/688'}, '689': {'label': 'Islamabad HC · Wealth Tax', 'path': 'wealth-tax/689', 'url': 'https://www.fbr.gov.pk/categ/wealth-tax/689'}, '690': {'label': 'Peshawar HC · Sales Tax', 'path': 'sales-tax/690', 'url': 'https://www.fbr.gov.pk/categ/sales-tax/690'}, '691': {'label': 'Peshawar HC · Income Tax', 'path': 'income-tax/691', 'url': 'https://www.fbr.gov.pk/categ/income-tax/691'}, '692': {'label': 'Peshawar HC · Customs Duty', 'path': 'customs-duty/692', 'url': 'https://www.fbr.gov.pk/categ/customs-duty/692'}, '693': {'label': 'Peshawar HC · Wealth Tax', 'path': 'wealth-tax/693', 'url': 'https://www.fbr.gov.pk/categ/wealth-tax/693'}, '694': {'label': 'Sindh HC · Sales Tax', 'path': 'sales-tax/694', 'url': 'https://www.fbr.gov.pk/categ/sales-tax/694'}, '695': {'label': 'Sindh HC · Income Tax', 'path': 'income-tax/695', 'url': 'https://www.fbr.gov.pk/categ/income-tax/695'}, '696': {'label': 'Sindh HC · Customs Duty', 'path': 'customs-duty/696', 'url': 'https://www.fbr.gov.pk/categ/customs-duty/696'}, '697': {'label': 'Sindh HC · Wealth Tax', 'path': 'wealth-tax/697', 'url': 'https://www.fbr.gov.pk/categ/wealth-tax/697'}, '698': {'label': 'Balochistan HC · Sales Tax', 'path': 'sales-tax/698', 'url': 'https://www.fbr.gov.pk/categ/sales-tax/698'}, '699': {'label': 'Balochistan HC · Income Tax', 'path': 'income-tax/699', 'url': 'https://www.fbr.gov.pk/categ/income-tax/699'}, '700': {'label': 'Balochistan HC · Customs Duty', 'path': 'customs-duty/700', 'url': 'https://www.fbr.gov.pk/categ/customs-duty/700'}, '701': {'label': 'Balochistan HC · Wealth Tax', 'path': 'wealth-tax/701', 'url': 'https://www.fbr.gov.pk/categ/wealth-tax/701'}, '702': {'label': 'Tax · Federal Excise Duty', 'path': 'federal-excise-duty/702', 'url': 'https://www.fbr.gov.pk/categ/federal-excise-duty/702'}, '704': {'label': 'Tax · Miscellaneous', 'path': 'miscellaneous/704', 'url': 'https://www.fbr.gov.pk/categ/miscellaneous/704'}, '705': {'label': 'Tax · Miscellaneous', 'path': 'miscellaneous/705', 'url': 'https://www.fbr.gov.pk/categ/miscellaneous/705'}, 'c0': {'label': 'Income-Tax-Circulars', 'url': 'https://www.fbr.gov.pk/Orders/Income-Tax-Circulars/231'}, 'c1': {'label': 'Federal-Excise-Circulars', 'url': 'https://www.fbr.gov.pk/Orders/Federal-Excise-Circulars/345'}, 'c2': {'label': 'Sales-Tax-Circulars', 'url': 'https://www.fbr.gov.pk/Orders/Sales-Tax-Circulars/180'}, 'c3': {'label': 'Customs-Circulars', 'url': 'https://www.fbr.gov.pk/Orders/Customs-Circulars/623'}, 'sro': {'label': 'Income tax SROs', 'url': 'https://www.fbr.gov.pk/showsros'}, 'na': {'label': 'National Assembly', 'url': 'https://na.gov.pk/en/downloads.php'}, 'sc': {'label': 'Supreme Court', 'url': 'https://www.supremecourt.gov.pk/latest-judgements/'}, 'shc': {'label': 'Sindh High Court', 'url': 'https://caselaw.shc.gov.pk/caselaw/'}, 'lhc': {'label': 'Lahore High Court', 'url': 'https://lhc.gov.pk/judgments'}, 'ihc': {'label': 'Islamabad High Court', 'url': 'https://mis.ihc.gov.pk/frmJgmnt.aspx?jgs=1'}, 'phc': {'label': 'Peshawar High Court', 'url': 'https://www.peshawarhighcourt.gov.pk/PHCCMS/reportedJudgments.php'}, 'bhc': {'label': 'Balochistan High Court', 'url': 'https://bhc.gov.pk/resources/judgments/justice-iqbal-ahmed-kasi/reported-judgments'}, 'atir': {'label': 'ATIR', 'url': 'https://atir.gov.pk/Judgements/'}}
+          courts=['sc', 'shc', 'lhc', 'ihc', 'phc', 'bhc', 'atir']
+          seed=['a2442c5d179205a74f46f01d', '2a2c226357594e884aa45716', '6c52eead0a93b36a6ab263a7', '89f424507f373bbd0d53c7b0', '11651795111a3216636fe124', '8b857de0f21001590de85d96', 'd7533d0651e860ea557afaa7', 'e4f2c08c42deea551989ef92', '3b11d33b49116a47b156dfad', '35c73263734161bbdea99af2', '0aa9423b5f8b75dbf7d6e399', 'd8d8216348ae5e60dfa4232b', 'f76dd3700e319b0ba97a501f', 'f57af84f4aaa96b472eaeba2', 'e89417311d0b4db5b633730c', '4918e722567ec8146073fe95', '6b63615c161ba45d0bc2b8db', '12b2967eef0aec696c0f2bb6', '8b9071eaaa2e8e5f4c5d365c', '2bea8eff81fe678b583ed0b4', '426a6e4cfa1d0aeb10e1bdfa', '0f3aae58f22a2420fe947b2d', '92b3b60319874f73a7a76b06', 'eb7070e5be24d6cce7907049', '67faace59d2be10786e7c838', 'e53e239b18bcc62a77684567', 'adf754e62d263daa99d1d54d', '2bd6cba07bcccc99f912ef72', '55fb1c541b00b2f7e6045517', '0d937bf1c0f5c050ebf02ef3', '4c0a1affc3cd3daadb0a41ad', '916c185e7bb1cf32cd15aa11', 'b8675e581a2cd8864b46e0d1', '589679cb48590382981092c1', 'ea2b8052b4832314add03b51', '9276758a3965d9f4c4c8cddb', 'a1702d3119f03dcdb5c6daaa', '4248b2ca6f6de49ccea5ac2b', '3aad9a2f94053b310721c035', '22556b65f369a1dc7891b779', '0d98092193d13cfda2b65dbe', 'b71ebe1f62a08e0f249ce59b', '7e5884d52cba929cf7354192', '493e0644acccff5f6707ef32', 'ddb25111fd4bd9ab255fb744', '2b0a4c8cd1b197e3f1fc2428', '6fbb4c30d232f4d272e33f45', 'e673e140ae50a731423d51fc', 'ab2d0f9dd3724dd300b8e568', 'e3df645658b45565426a5745', '02c9ccf3f78fbaff86cb658f', 'db5ce0498d475e87d45f507e', 'ac58288d201baa9288df166d', '0c00fde98a127999370b1e65', 'be30e8a88f36aa8b415b5f4d', 'd841e2a8b2b3652c84adc7dd', '9f602b2219d63abb99a4c3f3', '9722cba39a2bcced797485b2', 'bb5b18eff46c9046f59bfd47', '972de8ad0d3379a7a810e76e', '9cf197ec830cc3593f62eba8', '59e85bed646e5e620fd7555e', 'e9665a8c1d5c9781c2953db3', '33c89fbef3c7b5ee77c24dfc', '4939172f20e46fbc00f34a9c', 'a7c26af167256f680c171469', '3577424556eb38c88d3a480e', '8aac75e6451bed861fb05c62', '20e60c286475d48a095c0765', '449113ff08cc8c91fd154bac', 'f1c284991be4fb7cef915513', '41dbc33425b24f37b942fe98', '574d4663d9cc79fff6bfa0fd', 'd2535bb1dadda2a13e74d13d', '2221007b9aa5ca048f953d6e', '0ab6b7a3508463904921f1b0', '57c19eddc60382175f429ea3', 'b0590b93f035e4eebb0bf1ad', '4b6e1c0a5fef00fa819bcf2d', 'fd2fe44d530ead3a71f792b3', '20c1526b716d7b9ea3db8150', '3e7ac45ba119563b4defc74f', '8b48634569d6b015723bd737', 'e5a0540715cfc6c29796f929', '98858898cbde2e1b374199f7', '55adeed9ec6a33e252568b5e', '9874e6d086b59943063916ea', '3d7a47cf5830d88b461b28a6', '1d6ff430a68501d1f941548e', '1c99df454bc5fa1dc67c3829', '9a85b9bf6fff8385fe82022e', '9e13cd80536d4a9b9d75e03a', 'c55631c056b493add25d8fc1', '1777fed56f7c6b115131aeb6', 'f10cf206407270a3d3c4d2df', 'f83937e676cd2a723dcbb97a', '4e251ee7d108ebb0e6f166d2', '5fc03cdc18a9c037a397ca12', '6b0da11675f6a22ab40fd2db', '1b50a8851ba9b7a247f54d8e', '6296ed0fdc6c8605390fe84d', '67141b97ada05c362bd41d5b', 'eb532566f8b342f18844c62e', 'b7eb888486321abf08bafd59', '2993ab0cc5bdd9fb8bc04c0d', '41f4f789e211aaa619492f6e', 'd458d9c37404e9eda7abac7c', '278d9a1686c836b0c513f66b', 'e9b83ac4a52c1c691bc385ad', '423ec8babb07efe6f19d6504', '7392779a7f55cdc66d7957c6', 'f40239a9122e1d2cca415e8a', '070594abbf8a967314513cfc', '8430f95c5257989504bc9342', '1e3a66899453909026f34a13', '4a3c1c928e4c225cc586f87d', '464d713ff4ac8dc9ec5870b8', '194bc804a549e4b37d642969', 'aab99d73876f3737f70a747b', '140d3db89db25229fbb2ab70', 'd793547f1770eaa2e51e6ad6', '507c0c6d823f409e7693134e', 'ef63654a5e5268a7b6322606', '3397e9f5985bbaa15525408d', 'f5c7ccb80cc064c3fd63bcaa', '8dae1de71f3ed4b6210f4bd5', '12a0200bec1d4614073325a1', '015272125cdc6010bbd83fb2', '8d46285a5dffe6dca20657b1', '03234afacef6e3737970ccb7', '964d9bf506b8623bf092c95f', '5466b91a2372807358b525d5', '7f800e303365347e9e6516de', '95839b809cbe38a2ec10546d', '5abb4a212253b50cff556828', 'fd1febb2fee6fc1c87c6c156', '5ee476fd3abca46a5bc822f5', '38477c6fc59b4d7f5c443334', '81d7317f441f7bc7685bd5e0', '8b9de8456cfb42f7cf48edb5', '80a04945355dae87e9888e3a', '8ac82c68182979184c0bfbf0', 'c861b62f128f1e5f818528e9', '9891a0eb2f526cbb55ce4249', 'bde293343218f72b92f70b36', '98614d265a96d4c4ef99700f', 'ecf42a95841e34eb0b8d5a97', '60701190db5298d6d41f8d6b', 'f104e6603940a34ab5fa6111', '6b64239c4d89fcdec39101aa', '000c5e5ab4d1b22a4350ac3c', '37dc433954f6733902de76b2', 'e6c8857addc4465e5a8ae717', '6514a6b73ac4bcce46609d53', 'edf61397362799f3fc9d3714', 'c5b370f5e7d65b2326eb101c', '7b48e2d6472d6347b6b57fea', '3aebc57893b10443a93e3e8c', 'e4d3e0e1fec56b484a2fc19c', '51897f21e766e4e70ec97db8', '93fa82f1056a3618cd1e4575', '1fc5f7f068c9514f45871254', '218255d69c5efa02b0f3b2d5', 'dbbbe85cf2ef3428a088687d', '3fcfef8e4b12fbc53ae4d844', 'e5eb496fd8a88d2d053581f9', 'c87ef624ca85c885fbaef50f', '62b0bcc977b0293070bfbcd4', 'f6750a8b8b01252ad731fa82', 'a04f4f46382cac57f8dd54fa', '99e3369d0d984649fb38aa8c', '5e740c56351e42796277feec', '20b54ecc83d1789d3658b04a', '9619f02bab4317fefefa638f', '9674fb97b6fa82c64a110c46', '9c09041f7df720a114f5ee11', 'fa1c89cc1372ae549fc663a1', '63a673d9306e32406162454b', 'ddc3f2e40f0034491a1c9e2a', '63c0e81d789706cadb18f5b4', '8e61560083000e413484c5ca', '54941f4155c2ee40ae460549', '0fb3f215bcea93b1f399f15e', '4d928ab885a82207d2c43d21', 'e4c5c345c1a875185508f573', 'ea1d047d9c3eba220da734d0', 'ddf16b553c8df748fbada383', '4c2efd75959168df107a2eec']
+          known_ids=['a7336709ab0815f218fbdfd618a69c9c5d7c1cfd9c256e548fb8e46cbdb85d8c', 'd1d7edd3b3005066852326dd91875f4d1119746ac05419279e01242792771120', '90afb4df629b05117ca0082bb65e8b54fbec8c74e727bd305e4e65e52c8f5e56', '29da0424270106ec53d9546c83f211e299e0d3b4ad8b63aa632d863578e7c20b', 'f641512bda4330be16c85086aa26090d54aaa0b5a0b094a9076f749528ba1df3', '712e231958ebbc967b01ca7fbde94ea8e5535dfc4f28dc0f034de5a5b9ace7e5', '40c8f99d97e78fa857c1c0266338e565d08a21565ff30ba14cd7ff32f949968c', 'bbbaa0e54cd570c8f3f830491b1a82456d06aac110f64175de9d71eff6f9a9c9', '4ff26b5cc70489e40a4c358110014440df4e6f44e30add8f94aab8bb248c0619', '410e23ceeb77297d4259d2ac9c241f63d42e5831d95b16acabbce8f6db5b3d00', 'c24ad2a1c599cbf8dbfdeeb4ef752883f442b1bcfadc7ee93c91b7885657542a', 'dc16204d388ea31c90e46a6ba27042afacf109993f3d08b8f4ba22bad42c1639', '15bf2fb7bc921a69da136b983df1544da86190892e9243cbd4d354fa1cf4e53e', '7662fd637d863b5731c41c5d2a842c4b798b94f741644aaf45fa3f68401ab33f', 'f92b3c725896d8571af0d8c4cf028e396308f10e9323b5cd4770f02bea7bcd38', '1b97dbc6a54d76f017c1985b512beff01a8d60e2920865669cc2e0b7eada6fbc', '2f8f60a4703c49c009d763fbfb6ca505a5f13e231b1edbb9257e66a1fdba43cf', '05d8cce1b34c0a39843a23e540acf2f06df9a9d1561838ccefb4b240e9a2c960', 'e65c9e053bc69eb7873929386fa8cf8834c92ec3e22a13e16340a3d47f342902', 'a740491361676ba379d0df5387c80d03a0163a0e6813101e33fc7a94e99e6427', '0fb9e555ec87081d9a7d1e291ed710c1f55be7325f7e52f235ad203c7f4aec23', 'a17a0c7d20828d2564ce976dcb78637d9b58604e0ac8ba78ebb96436897bf728', '6ef156d5e9795c24075f526ae56e755408c42c77036f82aabf8fa9a4af44fefc', '23ef733d5f98583a18653818b5e87541d7b1e0df9607bf32c2443ae2e150ccd5', '3dd64e177a633c12e9d69f00151a1032695fe906b23f006c69c85c3e1488db74', '08483b51110b903a2ea8a9f442061e354549dea29ce08645571f282fcde5691a', '625d38feb03a231bb58afb70009a5d99f6840cab95360b91fbd36845d92c807d', 'a06705bef5a5bbdf41e43627c2e399721c87e62f1d6d8da8404d6cecdc0f7e82', '148c20de0ec2dc7f9f546113277d2b243caf02b3d83d2d2d356735fed659835a', 'cb8127fa31083792b946620d46165997b05cfdf82fef347915ac7e50e0a4605f', '7327b5fa1a4edf8f3e2cb262e05308856f6f3170a198ebbf67108769140b0f13', '1efbb68d5a71e5af36978d120036e711c5a107a11aaf6325ea0f38ea55dff663', 'd8cdc64074501885db77d0c48352b9e36da0b4cff503fc8272bd8edc4bb16df9', '711168003b9913619e68d24396753f015bc46e3a4dd5e770cc19527624c72e7f', 'f159f2dfb3bf056ed2197d619ac0d3eb7766af60a70b882b4ecaaed3a6d467df', '2430d4f95dbc00dc1800c800627b9e2e27ffe4346fda9f3d9887ea0a7670bc62', '18f7bf311b65c7f64a4c6074bac5515a4b7c886bec6b441ff0fcc195e780fb6b', '865cb30c47b1ad918c2373cf659486b6654fdb9a74d0939e816ec83c8e28e1d5', '2f743b2dfe2764f30fbe2f2f33c2bdc1d9b17690c9bea0ea0cc2519facf6d275', '34fdcb379befd592f6f5328105fdc84acdae4338c14b5424c3faeb027c37f366', '117da42cbadc33a91bf710ffe30317689baa01d6a886d7fa527ed066cbf60b7a', 'f25071ae76023142099b80cc67a126dc2b41705647c0169107dcd0201ab0298a', 'd9c92b82f870490bec9e34daabed0334186c627e506322b8b7a7aaa39d560239', '2db9c0674bda49a5e5c3ebd56ec96ff9f9b71a69ec783e510b118b010c7451f5', '2c9aa63469e6cd71f12dcf12ef9b03ab4ceebc0c4cfa29100138dd0e988303dc', '5f90df8124bfe87db7cd5c30485c394ce1b8de5a31b7e5b98e5b8a3006639ffe', 'ffe6e6645ca3579f249e2a0e0cbeeb3a523ff843c0c0fd5b267c99cd5f917e98', 'fb475774a1fa7a1689c269f37d49f80e6ce46491089f7dfd46745b7ef09c9e51', '56821c18a0f851c565c979ccc642ec5d747df219389c39ba66120b2ff77b6825']
+          from datetime import datetime,timezone
+          import itertools
+          tax=re.compile(r'\btax\b|taxation|inland revenue|customs|excise|withholding|\b(?:ITRA?|STA|FBR|ATIR|CIR|STR[A]?|TR|SCRA)\b',re.I)
+          def ihc():
+           req=Request('https://mis.ihc.gov.pk/ihc.asmx/GetLatestJgmntsNew',headers={'Content-Type':'application/json'},data=b'{}')
+           with direct.open(req,timeout=15) as r:rows=json.loads(json.load(r)['d'])
+           if not isinstance(rows,list):rows=[]
+           for term in ['Tax',['Inland Revenue','Customs'][day()%2]]:
+            try:
+             params=dict(PCASENO='0',PJUG='0',PADV='0',PYEAR=str(datetime.now(timezone.utc).year),pPrty=term,PDDATE='01/01/1900',PLANDMARK=1,PAFR='1')
+             req=Request('https://mis.ihc.gov.pk/ihc.asmx/srchDecisionClms',headers={'Content-Type':'application/json'},data=json.dumps(params).encode())
+             with direct.open(req,timeout=15) as r:data=json.loads(json.load(r)['d'])
+             if isinstance(data,list):rows.extend(data)
+            except Exception:pass
+           return [(urljoin('https://mis.ihc.gov.pk/',str(x['ATTACHMENTS']).replace('\\','/').lstrip('~/')).replace(' ','%20'),clean(' '.join(str(x.get(k,'')) for k in ['PARTIES','CASENO','DDATE']))) for x in rows if x.get("ATTACHMENTS")]
+          def sha(raw):return hashlib.sha256(raw).hexdigest()
+          def stamp():return datetime.now(timezone.utc).isoformat(timespec='seconds')
+          def day():return datetime.now(timezone.utc).date().toordinal()
+          def save(path,obj):
+           path.write_text(json.dumps(obj,ensure_ascii=False,separators=(',',':')))
+          def run(limit=15):
+           started=time.monotonic()
+           root=Path('public-data');root.mkdir(exist_ok=True)
+           path=root/'index.json'
+           state=json.loads(path.read_text()) if path.exists() else {'version':1,'items':[],'log':[],'seen':{},'retry':{}}
+           hashes=set(known_ids+[a['id'] for a in state['items']])
+           known=set(seed)|{sha(x['url'].encode())[:24] for x in state['items']}|set(state['seen'])
+           with ThreadPoolExecutor(4) as pool:pairs=list(pool.map(feed,feeds.items()))
+           missing=[feeds[k]['label'] for k,rows in pairs if not rows]
+           # Alternate forums and rotate through historical material alongside the first page.
+           buckets=[];recheck=[];alllinks={}
+           for k,rows in pairs:
+            fresh=[]
+            for u,t,g in rows:
+             t=clean(t)[:380];al=sha(u.encode())[:24]
+             if u in alllinks:continue
+             alllinks[u]=(t,g)
+             if al in known:recheck.append(u)
+             elif state['retry'].get(al,0)<=day():fresh.append(u)
+            if fresh:
+             offset=(day()*3)%len(fresh)
+             buckets.append(list(dict.fromkeys(fresh[:1]+fresh[offset:]+fresh[:offset])))
+           def rotate(seq):
+            i=day()%max(1,len(seq))
+            return seq[i:]+seq[:i]
+           queue=[u for row in itertools.zip_longest(*rotate(buckets)) for u in row if u]
+           # Optional public direct PDFs can be supplied by the repository owner.
+           manual=[]
+           for u,t,g in [('https://caselaw.shc.gov.pk/caselaw/download-file.php?citation=2026+SHC+KHI+1902%2C+2026+SHC+KHI+2058&doc=MzI2MTA3Y2Ztcy1kYzgz', 'AMS Supplies v CIR · IT Reference 140/2026 · judgment, 7 Oct 2026 · s.122(5A)', 'Sindh High Court'), ('https://caselaw.shc.gov.pk/caselaw/view-file/MzM2MTk5Y2Ztcy1kYzgz', 'D-7234/2026 · order, 2 Dec 2026 · sales tax recovery', 'Sindh High Court'), ('https://mis.ihc.gov.pk/attachments/judgements/70754/1/4348-16_639117696002417037.pdf', 'Pak Telecom Mobile v Chief CIR · WP 4348/2016 · judgment, hearing 2 Apr 2026 · s.152(5)', 'Islamabad High Court'), ('https://mis.ihc.gov.pk/attachments/judgements/209048/1/1125-26_639106344575105265.pdf', 'CM Pak Ltd v Federation · WP 1125 & 1126/2026 · judgment, hearing 25 Mar 2026 · s.4C', 'Islamabad High Court'), ('https://caselaw.shc.gov.pk/caselaw/download-file.php?citation=Nil&doc=MzI3MDUxY2Ztcy1kYzgz', 'Naseem Ahmed Shah v Federation · D-1628/2026 · order, 2 Oct 2026 · super tax', 'Sindh High Court'), ('https://sys.lhc.gov.pk/appjudgments/2024LHC3179.pdf', 'CIR v Masood-ul-Hassan · IT Reference 01/2019 and connected · judgment, hearing 20 May 2024', 'Lahore High Court')]:
+            al=sha(u.encode())[:24]
+            if al not in known and state['retry'].get(al,0)<=day():manual.append(u);alllinks[u]=(t,g)
+           if Path('extra.json').is_file():
+            for x in json.load(open('extra.json'))[:10]:
+             u=x['url']
+             if allowed(u) and sha(u.encode())[:24] not in known:
+              manual.append(u);alllinks[u]=(clean(x['title'])[:380],clean(x['group'])[:100])
+           queue=list(dict.fromkeys(manual+queue))
+           if recheck:queue.insert(min(limit-1,len(queue)),rotate(recheck)[0])
+           new=[];fail=[];same=0;attempts=0
+           for u in queue[:limit]:
+            if time.monotonic()-started>1070:break
+            attempts+=1
+            t,g=alllinks[u];al=sha(u.encode())[:24]
+            try:
+             raw=source(u)
+             if not raw.startswith(b'%PDF') or b'%%EOF' not in raw[-8192:]:raise ValueError('Not a complete PDF')
+             h=sha(raw)
+             if h in hashes:
+              same+=1;state['seen'][al]=day();continue
+             pages,ocr=extract(raw)
+             if sum(map(len,pages))<120:raise ValueError('Text unreadable')
+             if any(g==feeds[k]['label'] for k in courts) and not tax.search(' '.join(pages[:5])):raise ValueError('Tax link unconfirmed')
+             if al in known and not any(x['url']==u for x in state['items']) and h not in known_ids:
+              # Older base records have URL identifiers only. Establish their baseline once.
+              if al not in state['seen']:state['seen'][al]=h;same+=1;continue
+              if state['seen'][al]==h:same+=1;continue
+             meta=dict(id=h,url=u,title=t,group=g,kind='FBR archive' if re.search('HC|Court|Tribunal|ATIR',g) else 'Public update',ocr=ocr,at=stamp(),count=len(pages))
+             blob=gzip.compress(json.dumps(pages,ensure_ascii=False).encode(),mtime=0)
+             if len(blob)>8500000:raise ValueError('Too large')
+             meta['digest']=sha(blob)
+             (root/(h+'.bin')).write_bytes(blob)
+             assert json.loads(gzip.decompress((root/(h+'.bin')).read_bytes()))==pages
+             state['retry'].pop(al,None);new.append(meta);hashes.add(h)
+            except Exception as e:
+             state['retry'][al]=day()+5
+             fail.append([g,t[:100],type(e).__name__])
+           state['items']=new+state['items']
+           state['links']=[dict(url=u,title=t,group=g) for u,(t,g) in list(alllinks.items())[:2000]]
+           message=f'{len(pairs)-len(missing)}/{len(pairs)} indexes returned links · {len(new)} added · {len(fail)} failed · {same} duplicate or baseline · {len(queue)-attempts} deferred'
+           state['log']=[dict(at=stamp(),text=message,missing=missing,failed=fail)]+state['log'][:29]
+           save(path,state)
+           assert json.loads(path.read_text())['items']==state['items']
+           print(message,flush=True)
+           print('Empty or inaccessible:',', '.join(missing),flush=True)
+           if not alllinks:raise RuntimeError('No feed accessible. Check source availability.')
+          if __name__=='__main__':run()
+
+      - name: Save archive updates
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "GMvault updater"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- public-data/
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "Update public tax archive [skip ci]"
+          gh auth setup-git
+          git push origin HEAD:"$GITHUB_REF_NAME"
